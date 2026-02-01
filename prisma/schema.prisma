@@ -1,0 +1,243 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// MULTI-TENANT SAAS SCHEMA
+// Separação lógica por tenantId em cada tabela
+// ============================================
+
+// Tenant = Organização/Empresa que contrata o SaaS
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique // URL-friendly identifier
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Stripe customer info
+  stripeCustomerId String? @unique
+
+  // Tenant status
+  status TenantStatus @default(ACTIVE)
+
+  // Relations
+  users        User[]
+  subscription Subscription?
+  payments     Payment[]
+  invoices     Invoice[]
+
+  @@index([slug])
+  @@index([stripeCustomerId])
+}
+
+enum TenantStatus {
+  ACTIVE        // Tenant ativo e funcionando
+  SUSPENDED     // Pagamento falhou, acesso bloqueado
+  CANCELLED     // Assinatura cancelada pelo usuário
+  TRIAL         // Em período de trial
+  PENDING       // Aguardando primeiro pagamento
+}
+
+// User = Usuário individual, sempre vinculado a um Tenant
+model User {
+  id             String   @id @default(cuid())
+  email          String   @unique
+  name           String?
+  passwordHash   String
+  emailVerified  DateTime?
+  image          String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Multi-tenant: cada usuário pertence a um tenant
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // User role within the tenant
+  role     UserRole @default(MEMBER)
+
+  // Sessions and tokens
+  sessions Session[]
+
+  @@index([tenantId])
+  @@index([email])
+}
+
+enum UserRole {
+  OWNER    // Dono do tenant, pode gerenciar billing
+  ADMIN    // Admin, pode gerenciar usuários
+  MEMBER   // Membro comum
+}
+
+// Session para autenticação
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+// Subscription = Assinatura do Stripe vinculada ao Tenant
+model Subscription {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relação com Tenant (1:1)
+  tenantId String @unique
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Stripe subscription info
+  stripeSubscriptionId String            @unique
+  stripePriceId        String
+  stripeProductId      String?
+
+  // Subscription status
+  status               SubscriptionStatus @default(ACTIVE)
+
+  // Billing cycle
+  currentPeriodStart DateTime
+  currentPeriodEnd   DateTime
+  cancelAtPeriodEnd  Boolean  @default(false)
+  canceledAt         DateTime?
+
+  // Plan info
+  plan     PlanType @default(BASIC)
+  interval PlanInterval @default(MONTHLY)
+
+  // Trial info
+  trialStart DateTime?
+  trialEnd   DateTime?
+
+  @@index([stripeSubscriptionId])
+  @@index([status])
+}
+
+enum SubscriptionStatus {
+  ACTIVE            // Pagamento em dia, tudo funcionando
+  PAST_DUE          // Pagamento atrasado, em retry
+  CANCELED          // Cancelado
+  UNPAID            // Não pago após retries
+  INCOMPLETE        // Aguardando primeiro pagamento
+  INCOMPLETE_EXPIRED // Expirou sem completar
+  TRIALING          // Em trial
+  PAUSED            // Pausado
+}
+
+enum PlanType {
+  BASIC
+  PRO
+  ENTERPRISE
+}
+
+enum PlanInterval {
+  MONTHLY
+  YEARLY
+}
+
+// Payment = Registro de cada pagamento/tentativa
+model Payment {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  // Multi-tenant
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Stripe info
+  stripePaymentIntentId String  @unique
+  stripeInvoiceId       String?
+
+  // Payment details
+  amount       Int           // em centavos
+  currency     String        @default("brl")
+  status       PaymentStatus
+
+  // Error info (se falhou)
+  failureCode    String?
+  failureMessage String?
+
+  @@index([tenantId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+enum PaymentStatus {
+  SUCCEEDED
+  PENDING
+  FAILED
+  CANCELED
+  REQUIRES_ACTION
+  PROCESSING
+}
+
+// Invoice = Fatura do Stripe
+model Invoice {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  // Multi-tenant
+  tenantId String
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  // Stripe info
+  stripeInvoiceId String @unique
+
+  // Invoice details
+  amountDue      Int
+  amountPaid     Int
+  currency       String        @default("brl")
+  status         InvoiceStatus
+
+  // URLs
+  hostedInvoiceUrl String?
+  invoicePdf       String?
+
+  // Dates
+  periodStart DateTime
+  periodEnd   DateTime
+  dueDate     DateTime?
+  paidAt      DateTime?
+
+  @@index([tenantId])
+  @@index([status])
+}
+
+enum InvoiceStatus {
+  DRAFT
+  OPEN
+  PAID
+  VOID
+  UNCOLLECTIBLE
+}
+
+// WebhookEvent = Log de eventos do Stripe para debugging
+model WebhookEvent {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+
+  stripeEventId   String @unique
+  eventType       String
+  processed       Boolean @default(false)
+  processingError String?
+
+  // Raw payload for debugging
+  payload Json
+
+  @@index([stripeEventId])
+  @@index([eventType])
+  @@index([processed])
+}
